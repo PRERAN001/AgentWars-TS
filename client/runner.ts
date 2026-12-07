@@ -30,7 +30,7 @@ export function move(direction: Direction): Action {
  *
  * Placing a bomb consumes your turn (you stay in place without leaving a trail).
  * Requires `state.hasBomb` to be `true`. When the countdown hits `0`, the bomb
- * detonates in a 3x3 blast centered on its tile, destroying trails, obstacles,
+ * detonates in a 3x3 blast centered on its tile, destroying trails (fixed obstacles are indestructible),
  * and any agent caught inside (hitting both agents results in a draw).
  */
 export function placeBomb(countdown: BombCountdown): Action {
@@ -123,6 +123,7 @@ export async function runAgent<
 
   let shuttingDown = false;
   let finished = false;
+  let viewerHolding = false;
   let activeWs: WebSocket | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -158,7 +159,7 @@ export async function runAgent<
     resolveDone = resolve;
   });
 
-  const cleanup = async () => {
+  const cleanup = async (closeViewer = true) => {
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
@@ -175,13 +176,16 @@ export async function runAgent<
       }
     }
     activeWs = null;
-    await viewer.close();
+    if (closeViewer) {
+      await viewer.close();
+    }
   };
 
   const finish = async () => {
-    if (finished) return;
+    if (finished && !viewerHolding) return;
     finished = true;
-    await cleanup();
+    viewerHolding = false;
+    await cleanup(true);
     resolveDone();
   };
 
@@ -279,7 +283,16 @@ export async function runAgent<
             console.log(
               `[lobby_done] played=${msg.played} wins=${msg.wins} draws=${msg.draws} losses=${msg.losses} points=${msg.points}`,
             );
-            await finish();
+            if (boundPort > 0) {
+              finished = true;
+              viewerHolding = true;
+              await cleanup(false);
+              console.log(
+                `[viewer] View match replay at http://127.0.0.1:${boundPort}/ (press Ctrl+C to exit)`,
+              );
+            } else {
+              await finish();
+            }
             break;
 
           case "lobby_quarantined":
