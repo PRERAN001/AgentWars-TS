@@ -1,3 +1,4 @@
+import { createSearchBoard, observe, duelValues, fogTerritory, type SearchBoard } from "./territory.js";
 import {
     CENTRE, DIRECTIONS, computeLegalMoves, coordKey, inBounds, inVisionWindow,
     move, parseCoordKey, placeBomb, runAgent, simulateMove,
@@ -15,6 +16,7 @@ const tournamentState: TournamentState = { matchesPlayed: 0, wins: 0, draws: 0, 
 const centre = coordKey(CENTRE);
 
 interface MatchState {
+    search: SearchBoard;
     turnCount: number;
     neighbours: Map<string, string[]>;
     possible: Set<string>;
@@ -34,7 +36,7 @@ function createMatch(size: number, opponent: Coord | null): MatchState {
                 .filter(([row, col]) => inBounds(row, col, size)).map(coordKey));
         }
     }
-    return { neighbours, possible: new Set(opponent ? [coordKey(opponent)] : neighbours.keys()), turnCount: 0,
+    return { search: createSearchBoard(size), neighbours, possible: new Set(opponent ? [coordKey(opponent)] : neighbours.keys()), turnCount: 0,
         escape: [], ownBlastTurn: 0, bombSeen: false, lastBomb: null, clearedMemory: new Set() };
 }
 
@@ -332,34 +334,6 @@ function survivalMargin(first: string, origin: string, enemy: string | null,
     return bestMargin;
 }
 
-// Compare our move with each legal simultaneous reply. A collision burns
-// the destination and leaves both players at their starting positions.
-function territoryAfterReply(here: string, first: string, rival: string, blocked: Set<string>,
-    match: MatchState): number {
-    let worst = Infinity;
-    for (const reply of match.neighbours.get(rival)!) {
-        if (blocked.has(reply)) continue;
-        const occupied = new Set(blocked);
-        occupied.add(first);
-        occupied.add(reply);
-        const collision = first === reply;
-        const ours = arrivalTimes(collision ? here : first, occupied, match);
-        const theirs = arrivalTimes(collision ? rival : reply, occupied, match);
-        let balance = 0;
-        for (const [tile, time] of ours) {
-            if (time < (theirs.get(tile) ?? Infinity)) balance++;
-        }
-        for (const [tile, time] of theirs) {
-            if (time < (ours.get(tile) ?? Infinity)) balance--;
-        }
-        if (ours.size === 1 && theirs.size > 1) balance -= match.neighbours.size;
-        if (theirs.size === 1 && ours.size > 1) balance += match.neighbours.size;
-        worst = Math.min(worst, balance);
-    }
-    return Number.isFinite(worst) ? worst : 0;
-}
-
-
 // A single contested square can connect several rooms. In a depth-first
 // tree, a branch with no other link above that square is lost if it closes.
 function areaAfterPassageCloses(start: string, region: Set<string>, contested: Set<string>,
@@ -399,6 +373,7 @@ function onTurn(state: TurnState, match: MatchState): Action {
         match.turnCount = state.oppLastSeenTurn ?? state.t;
     }
     const walls = new Set(state.obstacles.map(coordKey));
+    observe(match.search, state);
     const contested = trackOpponent(state, match, walls);
     const remembered = rememberedTrails(state, match);
     const uncertainTrails = [...remembered].filter(tile => !inVisionWindow(state.pos, parseCoordKey(tile)));
@@ -415,6 +390,8 @@ function onTurn(state: TurnState, match: MatchState): Action {
     }
 
     const bomb = state.placed;
+    const duels = duelValues(state, match.search, legal, blocked);
+    const fog = fogTerritory(state, match.search, legal, blocked, match.possible, 16);
     const blastTurn = bomb && (bomb.cd !== undefined ? bomb.pt + bomb.cd : match.ownBlastTurn || null);
     const zone = new Set<string>();
     if (bomb) {
@@ -487,8 +464,8 @@ function onTurn(state: TurnState, match: MatchState): Action {
         const isolated = !bomb && !state.hasBomb && !region.has(centre)
             && area <= 12 && match.possible.size > 0 && [...match.possible].every(enemy =>
                 !region.has(enemy) && !match.neighbours.get(enemy)!.some(tile => region.has(tile)));
-        const duel = state.opp && !bomb ? territoryAfterReply(coordKey(state.pos), key, coordKey(state.opp), blocked, match) : 0;
-        const score = 4 * duel + area + 0.1 * (possibleArea - area) + walkLength(key, region, match)
+        const duel = duels.get(dir) ?? 0;
+        const score = 14 * fog.get(dir)! + 10 * duel + area + 0.1 * (possibleArea - area) + walkLength(key, region, match)
             + survival + (bomb ? 0 : 5 * visibleRun(key, visibleRegion, match))
             + 4 * territory - exits.length + 0.2 * opponentDistance
             - (disputed ? 6 : 0)
@@ -499,7 +476,7 @@ function onTurn(state: TurnState, match: MatchState): Action {
         const priority = [Number(survivesBlast), Number(!inZone || inside),
             Number(exits.length > 0), Number(roomToContinue), Number(secureExit && survivesCollision),
             Number(exits.length > 1), Number(!centreRisk),
-            Number(!inZone), Number(bomb && key === match.escape[0]), retainedArea, area, score];
+            Number(!inZone), Number(bomb && key === match.escape[0]), Math.min(retainedArea, 12), score, area];
         return { dir, key, priority, isolated, region };
     });
     // When every choice stays in a separate pocket, a forced corridor can
